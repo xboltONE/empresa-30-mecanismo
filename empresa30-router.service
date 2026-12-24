@@ -1,0 +1,17 @@
+[Unit]
+Description=Router central de chaves da Empresa 3.0
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/empresa-agentes/empresa30
+Environment=E30_MODO=ficheiros
+Environment=E30_CHAVES_DIR=/home/ubuntu/empresa-agentes
+Environment=E30_ANON_FILE=/home/ubuntu/empresa-agentes/empresa30/anon.key
+ExecStart=/usr/bin/python3 /home/ubuntu/empresa-agentes/empresa30/router.py servir --porta 8790
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

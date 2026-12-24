@@ -1,0 +1,10 @@
+[Unit]
+Description=Acorda o temporizador da Empresa 3.0 de 3 em 3 minutos
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=3min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

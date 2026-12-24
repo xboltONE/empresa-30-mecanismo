@@ -1,0 +1,11 @@
+[Unit]
+Description=Temporizador da Empresa 3.0 (uma varredura)
+After=network-online.target empresa30-router.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ubuntu/empresa-agentes/empresa30
+Environment=E30_ROUTER_URL=http://127.0.0.1:8790/chat
+Environment=E30_ANON_FILE=/home/ubuntu/empresa-agentes/empresa30/anon.key
+ExecStart=/usr/bin/python3 /home/ubuntu/empresa-agentes/empresa30/temporizador.py varrer
