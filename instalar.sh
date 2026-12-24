@@ -63,7 +63,7 @@ vals = ", ".join(
     f"('{n}', '{h}', true)" for n, h in hashes.items())
 sql = ("insert into e30_private.tokens (nome, hash, ativo) values "
        + vals +
-       " on conflict (nome) do update set hash = excluded.hash, ativo = true;")
+       " on conflict (nome, hash) do update set ativo = true;")
 fic_s = dest / "registar-hashes.sql"
 fic_s.write_text(sql + "\n")
 os.chmod(fic_s, 0o600)
