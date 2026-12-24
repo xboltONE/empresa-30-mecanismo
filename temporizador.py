@@ -8,7 +8,10 @@ agente. Cada varredura:
 2. Pega no proximo trabalho pendente (prioridade, depois antiguidade).
    Se a fila estiver vazia, puxa uma tarefa minima do stock.
 3. Executa-o atraves do router central de chaves.
-4. Conclui com resultado (ou marca falha; a 3.a falha estaciona).
+4. Passa a resposta pela porta de aceitação (recusa/vazio/curto ou
+   texto sem evidência de execução NAO conclui — ver bloco abaixo).
+   So conclui, e sempre como 'concluido' a aguardar revisão, nunca
+   'publicado'. Falhas marcam falha; a 3.a falha estaciona.
 
 Uso:
   temporizador.py varrer        # uma varredura completa
@@ -25,6 +28,123 @@ ANON_FILE = pathlib.Path(os.environ.get(
     "E30_ANON_FILE", str(pathlib.Path.home() / "workspace/empresa/vm-fila/.anon-key")))
 ROUTER = os.environ.get("E30_ROUTER_URL", "http://127.0.0.1:8790/chat")
 EU = "temporizador"
+
+# ---------------------------------------------------------------------------
+# Porta de aceitação (correção de 2026-12-24)
+#
+# Defeito que isto corrige: o temporizador concluía trabalhos com qualquer
+# texto de ~20+ caracteres vindo do modelo — incluindo recusas ("I'm sorry,
+# but I can't help with that.") e planos em texto sem execução nenhuma.
+# Foi assim que os trabalhos 3 e 5 foram dados como concluído/publicado e
+# tiveram de ser reabertos à mão.
+#
+# O que fica verificado POR PROGRAMA antes de e30_concluir ser chamado:
+#   1. Recusa ou não-resposta do modelo (padrões em PT e EN) -> FALHA:
+#      o trabalho volta à fila, a tentativa conta e o serviço sugerido
+#      roda (a rotação é feita por e30_falhar, na base).
+#   2. Comprimento mínimo substantivo do texto do modelo
+#      (MIN_CARACTERES; o limite antigo, na base, era 20 caracteres).
+#   3. Evidência de execução: a resposta tem de trazer uma secção
+#      "EVIDÊNCIA:" com conteúdo substantivo, a dizer o que foi
+#      efetivamente produzido ou alterado. Um plano, ou uma descrição do
+#      que o modelo faria, sem essa secção (ou com ela vazia, ou a
+#      declarar que nada foi executado) é FALHA PARCIAL: o texto fica
+#      registado como nota no trabalho, mas o trabalho NÃO conclui —
+#      volta à fila com a tentativa contada.
+#
+# O que o programa NÃO verifica (continua a precisar de revisão):
+#   - Se a evidência é verdadeira. O modelo pode inventá-la; só uma
+#     revisão contra o critério de aceitação o deteta. Por isso o
+#     temporizador NUNCA publica: conclui sempre com p_publicado=False.
+#     O estado 'concluido' dado pelo mecanismo significa "aguarda
+#     revisão"; um trabalho só passa a 'publicado' depois de uma conta
+#     Muse rever o resultado contra o critério. (Ainda não existe um
+#     RPC de revisão/publicação; até existir, nenhum trabalho executado
+#     por modelos gratuitos deve ser dado como entregue sem essa revisão.)
+# ---------------------------------------------------------------------------
+import re
+
+MIN_CARACTERES = 200        # mínimo substantivo do texto do modelo
+MIN_EVIDENCIA = 40          # mínimo da secção EVIDÊNCIA:
+
+# Padrões de recusa / não-resposta (PT e EN). Verificados no início da
+# resposta (primeiros 300 caracteres); os padrões "fortes" são
+# verificados no texto inteiro. Manter em sincronia com router.py.
+PADROES_RECUSA = [
+    r"i'?m sorry,? but",
+    r"i (?:can'?t|cannot) (?:help|assist)",
+    r"i'?m unable to",
+    r"i am unable to",
+    r"as an ai\b",
+    r"i'?m (?:just )?an ai\b",
+    r"i don'?t have (?:the )?(?:ability|access|capability)",
+    r"my apologies,? but",
+    r"não posso ajudar",
+    r"nao posso ajudar",
+    r"não posso (?:fazer|executar|aceder|ajudar)",
+    r"nao posso (?:fazer|executar|aceder)",
+    r"como (?:uma? )?ia\b",
+    r"sou apenas (?:um|uma) (?:ia|modelo|assistente)",
+    r"desculpe,? mas não posso",
+    r"desculpe,? mas nao posso",
+    r"infelizmente,? não (?:posso|consigo)",
+    r"infelizmente,? nao (?:posso|consigo)",
+]
+PADROES_RECUSA_FORTES = [
+    r"can'?t help with that",
+    r"cannot help with that",
+    r"não posso ajudar",
+    r"nao posso ajudar",
+]
+# Secção EVIDÊNCIA: que declara, ela própria, que nada foi executado.
+PADROES_EVIDENCIA_VAZIA = [
+    r"^\s*(?:nada|nenhum|nenhuma|sem evid[êe]ncia)\b",
+    r"não (?:foi|é) poss[íi]vel executar",
+    r"nao (?:foi|e) possivel executar",
+    r"não executei",
+    r"nao executei",
+    r"nada foi (?:produzido|alterado|executado|feito)",
+    r"n[ãa]o (?:foi )?(?:produzido|alterado|executado) nada",
+]
+# Marcadores típicos de texto que é só um plano (usados só para rotular
+# o motivo da falha parcial; quem rejeita é a falta de evidência).
+MARCADORES_PLANO = [
+    r"plano de implementa",
+    r"passos (?:para|de) ",
+    r"\bdeve (?:criar|implementar|adicionar|configurar)\b",
+    r"\bserá (?:necessário|preciso)\b",
+    r"\bsera (?:necessario|preciso)\b",
+]
+
+
+def _algum(padroes, texto):
+    return any(re.search(p, texto, re.IGNORECASE) for p in padroes)
+
+
+def avaliar_resultado(texto):
+    """Classifica o texto devolvido pelo modelo.
+
+    Devolve (veredito, motivo): veredito é 'ok', 'falha' (recusa, vazio
+    ou curto demais) ou 'parcial' (texto sem evidência de execução).
+    """
+    t = (texto or "").strip()
+    if not t:
+        return "falha", "resposta vazia do modelo"
+    if _algum(PADROES_RECUSA, t[:300]) or _algum(PADROES_RECUSA_FORTES, t):
+        return "falha", "recusa ou não-resposta do modelo"
+    if len(t) < MIN_CARACTERES:
+        return "falha", (f"resposta demasiado curta para ser um resultado "
+                         f"({len(t)} caracteres; mínimo {MIN_CARACTERES})")
+    m = re.search(r"(?im)^\s*evid[êe]ncia\s*:\s*(.*)$", t)
+    if not m:
+        rotulo = ("só um plano/descrição do que fazer"
+                  if _algum(MARCADORES_PLANO, t.lower())
+                  else "sem secção de evidência")
+        return "parcial", f"resposta {rotulo}, sem evidência de execução"
+    evidencia = (m.group(1) + t[m.end():]).strip()
+    if len(evidencia) < MIN_EVIDENCIA or _algum(PADROES_EVIDENCIA_VAZIA, evidencia):
+        return "parcial", "secção EVIDÊNCIA: vazia ou a declarar que nada foi executado"
+    return "ok", ""
 
 
 def meu_token():
@@ -56,9 +176,17 @@ def executar_no_router(job, token):
     corpo = {"prompt": job.get("prompt") or job["descricao"]}
     if job.get("servico"):
         corpo["servico"] = job["servico"]
+    sistema = ""
     if job.get("criterio"):
-        corpo["sistema"] = ("Critério de aceitação do trabalho: " + job["criterio"] +
-                            ". Responde de forma concreta e curta, em português.")
+        sistema = ("Critério de aceitação do trabalho: " + job["criterio"] + ". ")
+    # A porta de aceitação (avaliar_resultado) exige esta secção: sem ela,
+    # a resposta é tratada como plano/não-execução e o trabalho não conclui.
+    sistema += ("Executa o trabalho e apresenta o resultado concreto, em português. "
+                "Termina SEMPRE a resposta com uma secção 'EVIDÊNCIA:' que descreva "
+                "apenas o que foi efetivamente produzido ou alterado (ficheiros, "
+                "contagens, resultados concretos) — nunca um plano. Um plano ou uma "
+                "descrição do que farias é rejeitado como trabalho não executado.")
+    corpo["sistema"] = sistema
     req = urllib.request.Request(
         ROUTER, data=json.dumps(corpo).encode(), method="POST",
         headers={"X-Credencial": token, "Content-Type": "application/json"})
@@ -87,11 +215,36 @@ def varrer(so_pegar=False):
         r = executar_no_router(job, tok)
         if not r.get("ok"):
             raise RuntimeError("router: " + json.dumps(r.get("erros", r), ensure_ascii=False)[:400])
+        texto = (r.get("texto") or "").strip()
+        veredito, motivo = avaliar_resultado(texto)
+        if veredito == "falha":
+            # Recusa/vazio/curto: falha normal — volta à fila, a tentativa
+            # conta e e30_falhar roda o serviço sugerido.
+            res = rpc("e30_falhar", {"p_token": tok, "p_quem": EU, "p_id": job["id"],
+                                     "p_motivo": ("resposta rejeitada pela porta de "
+                                                  "aceitação: " + motivo)[:300]})
+            print("resposta rejeitada (falha):", motivo, "|",
+                  json.dumps(res, ensure_ascii=False), flush=True)
+            return res
+        if veredito == "parcial":
+            # Sem evidência de execução: o texto fica como NOTA no trabalho
+            # (e30_falhar anexa o motivo ao resultado), mas NÃO conclui.
+            nota = ("resultado sem evidência de execução — registado como nota, "
+                    "trabalho NÃO concluído (" + motivo + "). "
+                    "Texto devolvido pelo modelo: " + texto[:1200])
+            res = rpc("e30_falhar", {"p_token": tok, "p_quem": EU, "p_id": job["id"],
+                                     "p_motivo": nota[:2000]})
+            print("resposta sem evidência (falha parcial):", motivo, "|",
+                  json.dumps(res, ensure_ascii=False), flush=True)
+            return res
+        # Aceite pela porta. Mesmo assim, o temporizador NUNCA publica:
+        # 'concluido' = aguarda revisão de uma conta Muse contra o
+        # critério; 'publicado' exige essa revisão (ver bloco no topo).
         res = rpc("e30_concluir", {
             "p_token": tok, "p_quem": EU, "p_id": job["id"],
-            "p_resultado": (f"[{r['servico']}/{r['modelo']}] " + r["texto"])[:8000],
-            "p_publicado": job.get("tipo") == "entrega"})
-        print("conclusao:", json.dumps(res, ensure_ascii=False), flush=True)
+            "p_resultado": (f"[{r['servico']}/{r['modelo']}] " + texto)[:8000],
+            "p_publicado": False})
+        print("conclusao (aguarda revisão):", json.dumps(res, ensure_ascii=False), flush=True)
         return res
     except Exception as e:
         res = rpc("e30_falhar", {"p_token": tok, "p_quem": EU, "p_id": job["id"],

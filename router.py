@@ -54,6 +54,57 @@ CONNECTORES = {
 }
 CONN_DIR = pathlib.Path.home() / "workspace/custom-connectors"
 
+# ---------------------------------------------------------------------------
+# Deteção de recusa / não-resposta (correção de 2026-12-24)
+#
+# Um serviço que devolve uma recusa ("I'm sorry, but I can't help with
+# that.") ou uma resposta vazia NAO conta como sucesso: o router trata-a
+# como tentativa falhada, regista-a em e30_chamadas com ok=false e roda
+# para o serviço seguinte — tal como faz com erros técnicos. Foi uma
+# recusa destas, aceite como resultado, que "concluiu" o trabalho 5.
+# O router NAO impõe comprimento mínimo nem evidência de execução: isso
+# é a porta de aceitação do temporizador, que conhece o trabalho e o
+# critério. Aqui só se rejeita o que não é resposta de todo.
+# Manter os padrões em sincronia com temporizador.py.
+# ---------------------------------------------------------------------------
+import re
+
+PADROES_RECUSA = [
+    r"i'?m sorry,? but",
+    r"i (?:can'?t|cannot) (?:help|assist)",
+    r"i'?m unable to",
+    r"i am unable to",
+    r"as an ai\b",
+    r"i'?m (?:just )?an ai\b",
+    r"i don'?t have (?:the )?(?:ability|access|capability)",
+    r"my apologies,? but",
+    r"não posso ajudar",
+    r"nao posso ajudar",
+    r"não posso (?:fazer|executar|aceder|ajudar)",
+    r"nao posso (?:fazer|executar|aceder)",
+    r"como (?:uma? )?ia\b",
+    r"sou apenas (?:um|uma) (?:ia|modelo|assistente)",
+    r"desculpe,? mas não posso",
+    r"desculpe,? mas nao posso",
+    r"infelizmente,? não (?:posso|consigo)",
+    r"infelizmente,? nao (?:posso|consigo)",
+]
+PADROES_RECUSA_FORTES = [
+    r"can'?t help with that",
+    r"cannot help with that",
+    r"não posso ajudar",
+    r"nao posso ajudar",
+]
+
+
+def resposta_recusada(texto):
+    """True se o texto é vazio ou uma recusa/não-resposta do modelo."""
+    t = (texto or "").strip()
+    if not t:
+        return True
+    return (any(re.search(p, t[:300], re.IGNORECASE) for p in PADROES_RECUSA)
+            or any(re.search(p, t, re.IGNORECASE) for p in PADROES_RECUSA_FORTES))
+
 
 def ler_credenciais():
     d = {}
@@ -207,6 +258,9 @@ def chamar(quem, prompt, servico=None, modelo=None, sistema=None):
         try:
             texto = (via_ficheiros if MODO == "ficheiros" else via_connector)(
                 s, m, prompt, sistema)
+            if resposta_recusada(texto):
+                raise RuntimeError("resposta de recusa/vazia do modelo "
+                                   "(rejeitada pelo router; roda para o serviço seguinte)")
             registar(quem, s, m, True)
             return {"ok": True, "servico": s, "modelo": m, "texto": texto}
         except Exception as e:
