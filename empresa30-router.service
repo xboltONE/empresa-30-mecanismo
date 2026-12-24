@@ -5,7 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=ubuntu
 WorkingDirectory=/home/ubuntu/empresa-agentes/empresa30
+Environment=HOME=/home/ubuntu
+Environment=E30_CASA=/home/ubuntu
 Environment=E30_MODO=ficheiros
 Environment=E30_CHAVES_DIR=/home/ubuntu/empresa-agentes
 Environment=E30_ANON_FILE=/home/ubuntu/empresa-agentes/empresa30/anon.key

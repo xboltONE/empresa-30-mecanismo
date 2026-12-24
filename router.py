@@ -11,7 +11,9 @@ Modos de acesso aos servicos (E30_MODO):
 - "ficheiros"   (na VM): chama as APIs diretamente com ficheiros de
   chave procurados nas pastas provaveis da VM (E30_CHAVES_DIR primeiro,
   depois ~/empresa-agentes, ~/empresa-agentes/empresa30 e
-  ~/vm-exec/chaves), pelos padroes groq*.key, gemini*.key,
+  ~/vm-exec/chaves — com a "~" resolvida pelas homes candidatas de
+  _casas_candidatas, nunca pela home de root em servico systemd),
+  pelos padroes groq*.key, gemini*.key,
   mistral*.key, cohere*.key, openrouter*.key, vaaya*.key. No arranque
   regista que servicos encontrou (so nomes de ficheiros). Aproveita
   os ficheiros que ja la estiverem.
@@ -46,15 +48,53 @@ BASE = pathlib.Path(__file__).resolve().parent
 MODO = os.environ.get("E30_MODO", "connectores")
 CHAVES_DIR = pathlib.Path(os.environ.get(
     "E30_CHAVES_DIR", str(pathlib.Path.home() / "empresa-agentes")))
+
+
+def _casas_candidatas():
+    """Homes onde podem viver os ficheiros de chave, por ordem de
+    confianca. NAO basta Path.home(): como servico systemd sem
+    User=, o processo corre como root e Path.home() devolve /root.
+    Foi esse o defeito de 2026-12-24 na VM: o router so via as
+    chaves da pasta absoluta de E30_CHAVES_DIR (as groq*.key) e
+    nunca as gemini*.key de ~/vm-exec/chaves do utilizador ubuntu,
+    porque "~/vm-exec/chaves" resolvia para /root/vm-exec/chaves.
+    Fontes, por ordem:
+    1. E30_CASA — configuracao explicita (a unidade systemd define
+       E30_CASA=/home/ubuntu);
+    2. a home derivada do sitio onde o codigo esta instalado
+       (…/<home>/empresa-agentes/empresa30/router.py) — funciona
+       qualquer que seja o utilizador do processo;
+    3. Path.home() — correto quando o processo corre como o
+       utilizador dono das chaves (a unidade corre com User=ubuntu).
+    """
+    casas = []
+
+    def junta(p):
+        if p:
+            pp = pathlib.Path(p)
+            if pp not in casas:
+                casas.append(pp)
+
+    junta(os.environ.get("E30_CASA"))
+    partes = BASE.parts
+    if "empresa-agentes" in partes:
+        i = partes.index("empresa-agentes")
+        junta(pathlib.Path(*partes[:i]) if i else pathlib.Path("/"))
+    junta(pathlib.Path.home())
+    return casas
+
+
 # Pastas onde o modo "ficheiros" procura ficheiros de chave, por ordem:
-# E30_CHAVES_DIR primeiro (a pasta configurada no servico), depois os
-# sitios provaveis na VM onde ja existem chaves de trabalho anterior.
-# Sem repetidos; a procura nao e recursiva.
-_casa = pathlib.Path.home()
+# E30_CHAVES_DIR primeiro (a pasta configurada no servico), depois,
+# para cada home candidata, os sitios provaveis na VM onde ja existem
+# chaves de trabalho anterior. Sem repetidos; a procura nao e
+# recursiva.
 PASTAS_CHAVES = []
-for _p in (CHAVES_DIR, _casa / "empresa-agentes",
-           _casa / "empresa-agentes" / "empresa30",
-           _casa / "vm-exec" / "chaves"):
+for _p in [CHAVES_DIR] + [
+        _casa / _sub
+        for _casa in _casas_candidatas()
+        for _sub in ("empresa-agentes", "empresa-agentes/empresa30",
+                     "vm-exec/chaves")]:
     if _p not in PASTAS_CHAVES:
         PASTAS_CHAVES.append(_p)
 PADROES_CHAVE = {
