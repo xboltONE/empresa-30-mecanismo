@@ -12,6 +12,14 @@ Environment=E30_CASA=/home/ubuntu
 Environment=E30_MODO=ficheiros
 Environment=E30_CHAVES_DIR=/home/ubuntu/empresa-agentes
 Environment=E30_ANON_FILE=/home/ubuntu/empresa-agentes/empresa30/anon.key
+# Enderecos de escuta: por omissao so 127.0.0.1 (a propria VM).
+# Para o Parceiro e o Colega alcancarem o router, a sessao de
+# instalacao escreve o endereco da rede privada da VM (tailscale
+# ip -4) no ficheiro de ambiente router.env, que tem precedencia
+# sobre a linha seguinte. Nunca 0.0.0.0: o router recusa wildcard
+# e enderecos publicos no arranque.
+Environment=E30_BIND=127.0.0.1
+EnvironmentFile=-/home/ubuntu/empresa-agentes/empresa30/router.env
 ExecStart=/usr/bin/python3 /home/ubuntu/empresa-agentes/empresa30/router.py servir --porta 8790
 Restart=always
 RestartSec=10

@@ -11,16 +11,8 @@ instalação é a entrada única do costume pelo terminal da consola AWS
 
 ## Passos
 
-1. Obter o pacote na VM a partir do repositório público
-   `https://github.com/xboltONE/empresa-30-mecanismo` (a VM não precisa
-   de autenticação GitHub):
-   `git clone https://github.com/xboltONE/empresa-30-mecanismo.git`
-   e entrar na pasta clonada. O repositório só contém código — sem
-   credenciais nem chaves. As credenciais do router são geradas
-   localmente na VM pela primeira execução do `instalar.sh` (valores
-   aleatórios fortes, ficheiro com permissões 600, hashes registados na
-   base em `e30_private.tokens`; se já existirem credenciais na VM, o
-   script não as substitui).
+1. Copiar a pasta `mecanismo/` para `~/empresa-agentes/empresa30/` na VM
+   (ou `git pull` se estiver no repositório) e entrar nela.
 2. `bash instalar.sh` — o script:
    - copia os ficheiros e põe permissões 600 nas credenciais;
    - **lista os ficheiros de chave que já existem na VM** (`groq*.key`,
@@ -34,6 +26,36 @@ instalação é a entrada única do costume pelo terminal da consola AWS
 3. Confirmar no relatório do script: chamada de teste com resposta e
    varredura sem erro. A prova semanal gera-se com `prova.py` a partir
    da base, em qualquer máquina com acesso de gestão.
+
+## Abrir o router à rede privada (para Parceiro e Colega chamarem)
+
+Por omissão o router ouve só em `127.0.0.1` dentro da VM — o
+temporizador fala com ele assim, mas nenhuma outra máquina o
+alcança. Para o Parceiro e o Colega chamarem o router da VM a
+partir das máquinas deles, acrescenta-se o endereço da **rede
+privada** da VM aos endereços de escuta:
+
+1. Descobrir o endereço privado da VM: `tailscale ip -4`
+   (alternativa: `ip -4 addr show` e usar o endereço da interface
+   Tailscale ou da rede local — nunca um endereço público).
+2. Escrevê-lo no ficheiro de ambiente do serviço,
+   `/home/ubuntu/empresa-agentes/empresa30/router.env`, numa linha:
+   `E30_BIND=127.0.0.1,<endereco-privado-da-VM>`
+   (o `127.0.0.1` fica sempre, para o temporizador não partir;
+   a unidade `empresa30-router.service` lê este ficheiro com
+   `EnvironmentFile=`, com precedência sobre o valor por omissão).
+3. `sudo systemctl daemon-reload` (só se a unidade mudou) e
+   `sudo systemctl restart empresa30-router.service`.
+4. Provar: a linha de arranque no journal diz
+   `a ouvir em 127.0.0.1, <endereco-privado>` e
+   `curl -s -X POST http://<endereco-privado>:8790/chat ...`
+   a partir da própria VM responde com credencial válida e
+   devolve 401 sem credencial.
+
+Segurança: a abertura é só de rede. Todas as chamadas continuam a
+exigir credencial válida contra a base, e o código recusa no
+arranque endereços wildcard (`0.0.0.0`, `::`) e endereços
+públicos — o router nunca ouve para a internet.
 
 ## O que o router espera encontrar na VM
 

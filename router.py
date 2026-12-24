@@ -40,8 +40,21 @@ Uso:
 Protocolo: POST /chat, header "X-Credencial: <token>", corpo JSON
 {"prompt": "...", "servico": "groq"?, "modelo": "..."?, "sistema": "..."?}
 Resposta: {"ok": true, "servico": ..., "modelo": ..., "texto": ...}
+
+Enderecos de escuta (E30_BIND):
+- Lista de enderecos separados por virgulas onde o servico ouve.
+  Omisao segura: so 127.0.0.1 (a propria maquina; e assim que o
+  temporizador da VM fala com o router).
+- Para o Parceiro e o Colega alcancarem o router da VM a partir das
+  maquinas deles, acrescenta-se o endereco da rede privada da VM
+  (Tailscale): E30_BIND=127.0.0.1,<ip-privado-da-VM>. Descobre-se
+  esse endereco na VM com `tailscale ip -4` (ou `ip -4 addr`).
+- SEGURANCA: a abertura e so de rede, nunca de autenticacao — todas
+  as chamadas continuam a exigir credencial valida contra a base.
+  E o codigo recusa no arranque enderecos wildcard (0.0.0.0, ::)
+  e enderecos publicos: o router nunca ouve para a internet.
 """
-import hashlib, json, os, pathlib, subprocess, sys, time, urllib.request, urllib.error
+import hashlib, ipaddress, json, os, pathlib, socket, subprocess, sys, threading, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BASE = pathlib.Path(__file__).resolve().parent
@@ -449,12 +462,62 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(dados)
 
 
+_REDE_TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+
+
+def enderecos_escuta():
+    """Enderecos onde o router ouve, lidos de E30_BIND (lista
+    separada por virgulas). Omisao segura: ["127.0.0.1"].
+
+    So sao aceites enderecos de loopback, de redes privadas, de
+    link-local e da gama Tailscale (100.64.0.0/10 — que o modulo
+    ipaddress nao classifica como privada). Wildcard (0.0.0.0, ::)
+    e enderecos publicos sao recusados com erro no arranque: o
+    router nunca ouve para a internet. Mesmo ouvindo na rede
+    privada, todas as chamadas continuam a exigir credencial
+    valida contra a base (ver quem_chama)."""
+    brutos = [e.strip() for e in
+              os.environ.get("E30_BIND", "127.0.0.1").split(",")]
+    ends = []
+    for b in brutos:
+        if not b:
+            continue
+        try:
+            ip = ipaddress.ip_address(b)
+        except ValueError:
+            raise SystemExit(f"E30_BIND: endereco invalido: {b!r}")
+        if ip.is_unspecified:
+            raise SystemExit(
+                "E30_BIND: wildcard (0.0.0.0/::) recusado — o router "
+                "nunca ouve em todos os enderecos, isso abria-o a "
+                "internet. Indica enderecos concretos: 127.0.0.1 e "
+                "o endereco da rede privada (tailscale ip -4).")
+        if not (ip.is_loopback or ip.is_private or ip.is_link_local
+                or ip in _REDE_TAILSCALE):
+            raise SystemExit(
+                f"E30_BIND: {b} nao e loopback nem rede privada — "
+                "recusado. O router so ouve dentro da maquina e na "
+                "rede privada.")
+        if b not in ends:
+            ends.append(b)
+    return ends or ["127.0.0.1"]
+
+
+class _Servidor(HTTPServer):
+    def __init__(self, endereco, handler):
+        if ipaddress.ip_address(endereco[0]).version == 6:
+            self.address_family = socket.AF_INET6
+        super().__init__(endereco, handler)
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "servir":
         porta = 8790
         if "--porta" in sys.argv:
             porta = int(sys.argv[sys.argv.index("--porta") + 1])
-        print(f"router empresa30 na porta {porta} (modo {MODO})", flush=True)
+        ends = enderecos_escuta()
+        print(f"router empresa30 na porta {porta} (modo {MODO}) "
+              f"a ouvir em {', '.join(ends)}", flush=True)
         if MODO == "ficheiros":
             inv = inventario_chaves()
             if inv:
@@ -463,7 +526,13 @@ if __name__ == "__main__":
             else:
                 print("chaves: nenhum ficheiro de chave encontrado "
                       "nas pastas conhecidas", flush=True)
-        HTTPServer(("127.0.0.1", porta), Handler).serve_forever()
+        servidores = [_Servidor((e, porta), Handler) for e in ends]
+        for s in servidores[:-1]:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        try:
+            servidores[-1].serve_forever()
+        except KeyboardInterrupt:
+            pass
     elif len(sys.argv) >= 3 and sys.argv[1] == "testar":
         quem = sys.argv[2]
         if MODO == "ficheiros":
