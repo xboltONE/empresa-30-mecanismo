@@ -9,12 +9,26 @@ e regista cada tentativa na base (e30_chamadas, via RPC com token).
 
 Modos de acesso aos servicos (E30_MODO):
 - "ficheiros"   (na VM): chama as APIs diretamente com ficheiros de
-  chave encontrados em E30_CHAVES_DIR (descoberta automatica:
-  groq*.key, gemini*.key, mistral*.key, cohere*.key, openrouter*.key,
-  vaaya*.key). Aproveita os ficheiros que ja la estiverem.
+  chave procurados nas pastas provaveis da VM (E30_CHAVES_DIR primeiro,
+  depois ~/empresa-agentes, ~/empresa-agentes/empresa30 e
+  ~/vm-exec/chaves), pelos padroes groq*.key, gemini*.key,
+  mistral*.key, cohere*.key, openrouter*.key, vaaya*.key. No arranque
+  regista que servicos encontrou (so nomes de ficheiros). Aproveita
+  os ficheiros que ja la estiverem.
 - "connectores" (nesta maquina, testes): delega nos helpers dos
   connectors ja ligados, cujas chaves vivem no cofre. Nenhuma chave
   e copiada.
+
+Autenticacao de quem chama (fonte unica: a base):
+- As credenciais de amigo, parceiro e colega sao validadas contra
+  e30_private.tokens, atraves da RPC e30_validar (que usa por dentro
+  e30_private.valida — o mesmo mecanismo que valida as credenciais
+  de todas as RPC e30_*). Cada conta gera a sua credencial onde
+  estiver e regista na base apenas o hash sha256; o valor nunca e
+  partilhado com ninguem. A mesma credencial funciona igual no
+  router local e no router da VM.
+- Sem resposta da base, o router cai para o ficheiro local de
+  hashes (bootstrap/resiliencia). Detalhes junto a quem_chama.
 
 Uso:
   router.py servir [--porta 8790]     # servico HTTP
@@ -32,6 +46,22 @@ BASE = pathlib.Path(__file__).resolve().parent
 MODO = os.environ.get("E30_MODO", "connectores")
 CHAVES_DIR = pathlib.Path(os.environ.get(
     "E30_CHAVES_DIR", str(pathlib.Path.home() / "empresa-agentes")))
+# Pastas onde o modo "ficheiros" procura ficheiros de chave, por ordem:
+# E30_CHAVES_DIR primeiro (a pasta configurada no servico), depois os
+# sitios provaveis na VM onde ja existem chaves de trabalho anterior.
+# Sem repetidos; a procura nao e recursiva.
+_casa = pathlib.Path.home()
+PASTAS_CHAVES = []
+for _p in (CHAVES_DIR, _casa / "empresa-agentes",
+           _casa / "empresa-agentes" / "empresa30",
+           _casa / "vm-exec" / "chaves"):
+    if _p not in PASTAS_CHAVES:
+        PASTAS_CHAVES.append(_p)
+PADROES_CHAVE = {
+    "groq": "groq*.key", "gemini": "gemini*.key", "mistral": "mistral*.key",
+    "cohere": "cohere*.key", "openrouter": "openrouter*.key",
+    "vaaya": "vaaya*.key",
+}
 SUPABASE_URL = os.environ.get(
     "E30_SUPABASE_URL", "https://octpzhxlfusxolwuviwq.supabase.co/rest/v1")
 ANON_FILE = pathlib.Path(os.environ.get(
@@ -125,13 +155,70 @@ def mapa_hashes():
             for k, v in ler_credenciais().items()}
 
 
+# ---------------------------------------------------------------------------
+# Autenticacao de quem chama (passagem a producao, 2026-12-24)
+#
+# Fonte unica: a base. O router valida a credencial de quem chama
+# contra e30_private.tokens, atraves da RPC publica e30_validar, que
+# por dentro usa e30_private.valida — exatamente o mesmo mecanismo
+# que valida as credenciais de todas as RPC e30_* (e30_pegar,
+# e30_concluir, ...). Assim, uma credencial registada na base funciona
+# igual no router local e no router da VM: cada conta (amigo,
+# parceiro, colega) gera a sua credencial onde estiver e regista na
+# base apenas o hash sha256 (e30_private.tokens); o valor nunca e
+# partilhado com ninguem, nem precisa de existir em ficheiro no router.
+#
+# Fallback local: se a base nao responder (rede intermitente, chave
+# anonima em falta), o router aceita os hashes do ficheiro local
+# (router-credenciais.json, ou calculados de .credenciais — ver
+# mapa_hashes). E bootstrap e resiliencia, nao uma segunda fonte:
+# o temporizador chama o router de 3 em 3 minutos e o ciclo nao pode
+# parar porque a base falhou um instante. A base e consultada
+# primeiro e e a unica fonte onde credenciais novas ou rodadas
+# passam a existir.
+#
+# Credenciais internas do proprio servidor:
+# - "router": NUNCA e aceite como quem chama (nao esta em
+#   NOMES_ACEITES). Serve apenas para o router se autenticar as RPC
+#   da base ao registar as chamadas (ver registar) e continua a ser
+#   lida do ficheiro local .credenciais, como ate aqui.
+# - "temporizador": e validado como as outras credenciais (base
+#   primeiro, ficheiro local como fallback), porque e ele quem pede
+#   trabalho ao router em cada varredura.
+# ---------------------------------------------------------------------------
+NOMES_ACEITES = ("amigo", "parceiro", "colega", "temporizador")
+_cache_validacao = {}  # sha256(token) -> (nome, instante de expiracao)
+CACHE_VALIDACAO_S = 120
+
+
+def validar_na_base(token):
+    """Nome dono do token segundo a base (RPC e30_validar), ou None
+    se a credencial nao for valida ou a base nao responder."""
+    h = hashlib.sha256(token.encode()).hexdigest()
+    agora = time.time()
+    nome, expira = _cache_validacao.get(h, (None, 0))
+    if nome and agora < expira:
+        return nome
+    try:
+        r = rpc("e30_validar", {"p_token": token}, tentativas=2)
+    except Exception:
+        return None
+    if isinstance(r, dict) and r.get("ok") and r.get("quem") in NOMES_ACEITES:
+        _cache_validacao[h] = (r["quem"], agora + CACHE_VALIDACAO_S)
+        return r["quem"]
+    return None
+
+
 def quem_chama(token):
     if not token:
         return None
+    nome = validar_na_base(token)
+    if nome:
+        return nome
     h = hashlib.sha256(token.encode()).hexdigest()
-    for nome, hh in mapa_hashes().items():
-        if hh == h and nome in ("amigo", "parceiro", "colega", "temporizador"):
-            return nome
+    for n, hh in mapa_hashes().items():
+        if hh == h and n in NOMES_ACEITES:
+            return n
     return None
 
 
@@ -184,7 +271,31 @@ def via_connector(servico, modelo, prompt, sistema):
 # ---------- adaptadores: modo ficheiros (chaves na VM) ----------
 
 def ficheiros_chave(padrao):
-    return sorted(CHAVES_DIR.glob(padrao))
+    """Ficheiros de chave que correspondem ao padrao, procurados em
+    todas as pastas conhecidas (PASTAS_CHAVES), sem repetidos."""
+    vistos, encontrados = set(), []
+    for pasta in PASTAS_CHAVES:
+        try:
+            candidatos = sorted(pasta.glob(padrao))
+        except Exception:
+            continue
+        for f in candidatos:
+            if str(f) not in vistos:
+                vistos.add(str(f))
+                encontrados.append(f)
+    return encontrados
+
+
+def inventario_chaves():
+    """servico -> [nomes de ficheiros de chave encontrados].
+    So nomes de ficheiros e servicos — nunca valores. Usado no
+    arranque do servico (modo ficheiros) para registar o que ha."""
+    inv = {}
+    for servico, padrao in PADROES_CHAVE.items():
+        nomes = [f.name for f in ficheiros_chave(padrao)]
+        if nomes:
+            inv[servico] = nomes
+    return inv
 
 
 def http_json(url, chave, corpo, extra=None):
@@ -304,9 +415,21 @@ if __name__ == "__main__":
         if "--porta" in sys.argv:
             porta = int(sys.argv[sys.argv.index("--porta") + 1])
         print(f"router empresa30 na porta {porta} (modo {MODO})", flush=True)
+        if MODO == "ficheiros":
+            inv = inventario_chaves()
+            if inv:
+                for s, nomes in inv.items():
+                    print(f"chaves {s}: {', '.join(nomes)}", flush=True)
+            else:
+                print("chaves: nenhum ficheiro de chave encontrado "
+                      "nas pastas conhecidas", flush=True)
         HTTPServer(("127.0.0.1", porta), Handler).serve_forever()
     elif len(sys.argv) >= 3 and sys.argv[1] == "testar":
         quem = sys.argv[2]
+        if MODO == "ficheiros":
+            print("inventario de chaves:",
+                  json.dumps(inventario_chaves(), ensure_ascii=False),
+                  flush=True)
         prompt = sys.argv[3] if len(sys.argv) > 3 else \
             "Responde em portugues, numa frase curta: o router da Empresa 3.0 esta a funcionar?"
         servico = sys.argv[4] if len(sys.argv) > 4 else None
