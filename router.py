@@ -14,7 +14,11 @@ Modos de acesso aos servicos (E30_MODO):
   ~/vm-exec/chaves — com a "~" resolvida pelas homes candidatas de
   _casas_candidatas, nunca pela home de root em servico systemd),
   pelos padroes groq*.key, gemini*.key,
-  mistral*.key, cohere*.key, openrouter*.key, vaaya*.key. No arranque
+  mistral*.key, cohere*.key, openrouter*.key, vaaya*.key, zai*.key,
+  cloudflare*.key, sambanova*.key, llm7*.key. O servico cloudflare
+  le ainda o id da conta (que nao e segredo) de um ficheiro
+  cloudflare-conta.txt procurado nas mesmas pastas das chaves.
+  No arranque
   regista que servicos encontrou (so nomes de ficheiros). Aproveita
   os ficheiros que ja la estiverem.
 - "connectores" (nesta maquina, testes): delega nos helpers dos
@@ -113,7 +117,9 @@ for _p in [CHAVES_DIR] + [
 PADROES_CHAVE = {
     "groq": "groq*.key", "gemini": "gemini*.key", "mistral": "mistral*.key",
     "cohere": "cohere*.key", "openrouter": "openrouter*.key",
-    "vaaya": "vaaya*.key",
+    "vaaya": "vaaya*.key", "zai": "zai*.key",
+    "cloudflare": "cloudflare*.key", "sambanova": "sambanova*.key",
+    "llm7": "llm7*.key",
 }
 SUPABASE_URL = os.environ.get(
     "E30_SUPABASE_URL", "https://octpzhxlfusxolwuviwq.supabase.co/rest/v1")
@@ -122,14 +128,19 @@ ANON_FILE = pathlib.Path(os.environ.get(
 CRED_FILE = BASE / ".credenciais"
 HASH_FILE = BASE / "router-credenciais.json"
 
-ORDEM = ["groq", "vaaya", "gemini", "openrouter", "mistral", "cohere"]
+ORDEM = ["groq", "vaaya", "gemini", "zai", "openrouter", "mistral",
+         "cohere", "cloudflare", "sambanova", "llm7"]
 MODELOS = {
     "groq": "openai/gpt-oss-120b",
     "vaaya": "openai/gpt-oss-120b:free",
     "gemini": "gemini-flash-latest",
+    "zai": "glm-4.7-flash",
     "openrouter": "openai/gpt-oss-120b:free",
     "mistral": "mistral-small-latest",
     "cohere": "command-r-08-2024",
+    "cloudflare": "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+    "sambanova": "gpt-oss-120b",
+    "llm7": "default",
 }
 CONNECTORES = {
     "groq": "custom.groq", "gemini": "custom.gemini", "mistral": "custom.mistral",
@@ -376,6 +387,26 @@ def openai_compativel(url, chaves, modelo, prompt, sistema):
     raise RuntimeError(str(ultimo)[:300] if ultimo else "sem chaves")
 
 
+def conta_cloudflare():
+    """Id da conta Cloudflare para o endpoint Workers AI, lido do
+    ficheiro cloudflare-conta.txt procurado nas mesmas pastas das
+    chaves (PASTAS_CHAVES), pela mesma ordem. O id da conta nao e
+    segredo (esta publicado no CONNECTOR.md do custom.cloudflare);
+    por isso vive num ficheiro de texto simples ao lado das chaves
+    e nao num ficheiro .key. Devolve None se nao houver ficheiro
+    ou se estiver vazio."""
+    for pasta in PASTAS_CHAVES:
+        f = pasta / "cloudflare-conta.txt"
+        try:
+            if f.exists():
+                texto = f.read_text().strip()
+                if texto:
+                    return texto
+        except Exception:
+            continue
+    return None
+
+
 def via_ficheiros(servico, modelo, prompt, sistema):
     if servico == "groq":
         return openai_compativel(
@@ -397,6 +428,28 @@ def via_ficheiros(servico, modelo, prompt, sistema):
         return openai_compativel(
             "https://vaaya.ai/api/llm/v1/chat/completions",
             ficheiros_chave("vaaya*.key"), modelo, prompt, sistema)
+    if servico == "zai":
+        return openai_compativel(
+            "https://api.z.ai/api/paas/v4/chat/completions",
+            ficheiros_chave("zai*.key"), modelo, prompt, sistema)
+    if servico == "cloudflare":
+        conta = conta_cloudflare()
+        if not conta:
+            raise RuntimeError(
+                "cloudflare: falta cloudflare-conta.txt com o id da "
+                "conta nas pastas de chaves conhecidas")
+        return openai_compativel(
+            "https://api.cloudflare.com/client/v4/accounts/"
+            f"{conta}/ai/v1/chat/completions",
+            ficheiros_chave("cloudflare*.key"), modelo, prompt, sistema)
+    if servico == "sambanova":
+        return openai_compativel(
+            "https://api.sambanova.ai/v1/chat/completions",
+            ficheiros_chave("sambanova*.key"), modelo, prompt, sistema)
+    if servico == "llm7":
+        return openai_compativel(
+            "https://api.llm7.io/v1/chat/completions",
+            ficheiros_chave("llm7*.key"), modelo, prompt, sistema)
     if servico == "cohere":
         chaves = ficheiros_chave("cohere*.key")
         msgs = ([{"role": "system", "content": sistema}] if sistema else []) + \
